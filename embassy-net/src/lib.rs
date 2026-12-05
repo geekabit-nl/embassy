@@ -295,6 +295,10 @@ pub(crate) struct Inner {
     static_v6: Option<StaticConfigV6>,
     #[cfg(feature = "slaac")]
     slaac: bool,
+    /// RIGROLL: every address SLAAC formed besides `static_v6`'s, one per further prefix
+    /// advertised (PATCHES.md): kept when the addresses are applied, not dropped.
+    #[cfg(feature = "slaac")]
+    slaac_more: Vec<Ipv6Cidr, 4>,
     #[cfg(feature = "dhcpv4")]
     dhcp_socket: Option<SocketHandle>,
     #[cfg(feature = "dns")]
@@ -368,6 +372,8 @@ pub fn new<'d, D: Driver, const SOCK: usize>(
         static_v6: None,
         #[cfg(feature = "slaac")]
         slaac: false,
+        #[cfg(feature = "slaac")]
+        slaac_more: Vec::new(),
         #[cfg(feature = "dhcpv4")]
         dhcp_socket: None,
         #[cfg(feature = "dns")]
@@ -528,6 +534,12 @@ impl<'d> Stack<'d> {
     #[cfg(feature = "proto-ipv4")]
     pub fn config_v4(&self) -> Option<StaticConfigV4> {
         self.with(|i| i.static_v4.clone())
+    }
+
+    /// RIGROLL (PATCHES.md): call `f` with each address the interface has, IPv4 and IPv6
+    /// (link-local and every SLAAC address included), as it has them now.
+    pub fn for_each_address(&self, mut f: impl FnMut(IpCidr)) {
+        self.with(|i| i.iface.ip_addrs().iter().for_each(|a| f(*a)))
     }
 
     /// Get the current IPv6 configuration.
@@ -819,6 +831,20 @@ impl Inner {
             })
         }
 
+        // RIGROLL (PATCHES.md): and the further SLAAC addresses, after the link-local one so
+        // that a prefix too many is what goes for want of room, not it.
+        #[cfg(feature = "slaac")]
+        if self.slaac {
+            let more = self.slaac_more.clone();
+            self.iface.update_ip_addrs(|a| {
+                for address in more {
+                    if a.push(IpCidr::Ipv6(address)).is_err() {
+                        warn!("IPv6: no room for SLAAC address {:?}", address);
+                    }
+                }
+            })
+        }
+
         // Apply gateways
         #[cfg(feature = "proto-ipv4")]
         if let Some(gateway) = gateway_v4 {
@@ -937,6 +963,22 @@ impl Inner {
                 }
                 _ => None,
             });
+            // RIGROLL (PATCHES.md): the others too, which applying the configuration dropped.
+            self.slaac_more = self
+                .iface
+                .ip_addrs()
+                .iter()
+                .filter_map(|addr| match addr {
+                    IpCidr::Ipv6(a)
+                        if !Ipv6Cidr::LINK_LOCAL_PREFIX.contains_addr(&a.address())
+                            && Some(a) != ipv6_address =>
+                    {
+                        Some(*a)
+                    }
+                    _ => None,
+                })
+                .take(4)
+                .collect();
             self.static_v6 = if let Some(address) = ipv6_address {
                 let gateway = self
                     .iface
