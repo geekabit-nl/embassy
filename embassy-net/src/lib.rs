@@ -1166,6 +1166,77 @@ mod ntp_tests {
         assert!(ntp_servers(None, Ipv4Address::from(ME)).is_empty());
     }
 
+    /// xorshift64, for the generated packets below.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> usize {
+            (self.next() % n) as usize
+        }
+    }
+
+    #[test]
+    fn generated_packets_against_a_reading_of_their_own() {
+        // Packets with random options (message type, option 42 of any length, others,
+        // padding), for my address or another: the servers found are exactly the first
+        // three non-zero whole addresses of the option-42 data, and only in an ACK for me.
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..200_000 {
+            let mine = rng.below(4) != 0;
+            let yiaddr = if mine { ME } else { [10, 0, 0, rng.below(255) as u8] };
+            let mut options: std::vec::Vec<(u8, std::vec::Vec<u8>)> = std::vec::Vec::new();
+            for _ in 0..rng.below(6) {
+                let kind = [53, 42, 42, 6, 3, 1, 12][rng.below(7)];
+                let len = if kind == 53 { 1 } else { rng.below(20) };
+                let data = (0..len)
+                    .map(|_| if rng.below(5) == 0 { 0 } else { rng.next() as u8 })
+                    .map(|b| if kind == 53 { [1, 2, 5, 6][(b % 4) as usize] } else { b })
+                    .collect();
+                options.push((kind, data));
+            }
+            let refs: std::vec::Vec<(u8, &[u8])> = options.iter().map(|(k, d)| (*k, d.as_slice())).collect();
+            let got = servers(&packet(yiaddr, &refs));
+            let ack = options.iter().any(|(k, d)| *k == 53 && d == &[5]);
+            let expected: std::vec::Vec<Ipv4Address> = if ack && mine {
+                options
+                    .iter()
+                    .filter(|(k, _)| *k == 42)
+                    .flat_map(|(_, d)| d.chunks_exact(4).map(|q| Ipv4Address::new(q[0], q[1], q[2], q[3])))
+                    .filter(|a| !a.is_unspecified())
+                    .take(3)
+                    .collect()
+            } else {
+                std::vec::Vec::new()
+            };
+            assert_eq!(got, expected, "{options:?}");
+        }
+    }
+
+    #[test]
+    fn random_bytes_do_not_panic() {
+        // Whatever the buffer holds, at most three servers and no panic, in this
+        // reader or in smoltcp's option iterator under it.
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..200_000 {
+            let mut p = std::vec![0u8; 240 + rng.below(300)];
+            for b in p.iter_mut() {
+                *b = rng.next() as u8;
+            }
+            if rng.below(2) == 0 {
+                p[236..240].copy_from_slice(&[99, 130, 83, 99]);
+            }
+            if rng.below(2) == 0 {
+                p[16..20].copy_from_slice(&ME);
+            }
+            assert!(servers(&p).len() <= 3);
+        }
+    }
+
     #[test]
     fn at_most_three_and_no_partial_or_zero_address() {
         let many: std::vec::Vec<u8> = (1..=5).flat_map(|i| [10, 0, 0, i]).chain([0, 0, 0]).collect();
