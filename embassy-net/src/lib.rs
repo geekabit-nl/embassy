@@ -759,8 +759,13 @@ impl Inner {
                         socket.set_parameter_request_list(&DHCP_PARAMETER_REQUEST_LIST);
                         // safety: the resources outlive the stack (`new()` borrows them for
                         // `'d`), and nothing else uses this buffer.
-                        let packet = unsafe { &mut *self.dhcp_packet };
-                        socket.set_receive_packet_buffer(packet.write([0; DHCP_PACKET_LEN]));
+                        // Zeroed in place: `write([0; N])` could build the 1.4 kB array on the stack first.
+                        let packet = unsafe {
+                            let packet = &mut *self.dhcp_packet;
+                            core::ptr::write_bytes(packet.as_mut_ptr(), 0, 1);
+                            packet.assume_init_mut()
+                        };
+                        socket.set_receive_packet_buffer(packet);
                     }
                     let handle = self.sockets.add(socket);
                     self.dhcp_socket = Some(handle);
