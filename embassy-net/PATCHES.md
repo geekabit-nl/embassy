@@ -6,6 +6,8 @@ Branch `rigroll-embassy-net-0.9.1` of the fork `geekabit-nl/embassy`: embassy-ne
 
 - `Stack::for_each_address`: every address the interface has, so that mDNS can give them all.
 
+- NTP servers from DHCP (feature `dhcpv4-ntp`, off by default): the DHCP client asks for option 42 as well (`set_parameter_request_list(&[1, 3, 6, 42])`) and keeps each DHCP packet in a buffer in `StackResources` (`set_receive_packet_buffer`, 1432 bytes: the largest message smoltcp asks for with option 57, as a longer one would not be copied and leave an older packet behind). On a lease, the servers are read from option 42 of that packet, only if it is the DHCPACK for the address given; `Stack::dhcp_ntp_servers()` returns at most `MAX_NTP_SERVERS` (3), empty without a lease or option 42, cleared when the lease goes. Costs nothing without the feature. Asked for by max2ocpp and RIGROLL alike (6 December 2026).
+
 - `Cargo.toml`: `embassy-time`, `embassy-sync` and `embassy-net-driver` by version only, without `path`, so that as a git dependency they come from crates.io like everything else's (a second `embassy-time-driver` would conflict on its `links`).
 
 Meant to be offered upstream once smoltcp settles every prefix (smoltcp-rs/smoltcp#1165).

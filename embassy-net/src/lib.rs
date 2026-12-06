@@ -70,6 +70,17 @@ const LOCAL_PORT_MAX: u16 = 65535;
 const MAX_QUERIES: usize = 4;
 #[cfg(feature = "dhcpv4-hostname")]
 const MAX_HOSTNAME_LEN: usize = 32;
+/// RIGROLL (PATCHES.md): the largest DHCP message smoltcp asks for (its option 57: the
+/// Ethernet MTU less the IPv4 and UDP headers); a longer one would not be copied, leaving
+/// an older packet in the buffer.
+#[cfg(feature = "dhcpv4-ntp")]
+const DHCP_PACKET_LEN: usize = 1500 - 60 - 8;
+/// RIGROLL: NTP servers kept from DHCP option 42.
+#[cfg(feature = "dhcpv4-ntp")]
+pub const MAX_NTP_SERVERS: usize = 3;
+/// RIGROLL: subnet mask, router, DNS (smoltcp's defaults) and NTP servers.
+#[cfg(feature = "dhcpv4-ntp")]
+static DHCP_PARAMETER_REQUEST_LIST: [u8; 4] = [1, 3, 6, 42];
 
 /// Memory resources needed for a network stack.
 pub struct StackResources<const SOCK: usize> {
@@ -79,6 +90,9 @@ pub struct StackResources<const SOCK: usize> {
     queries: MaybeUninit<[Option<dns::DnsQuery>; MAX_QUERIES]>,
     #[cfg(feature = "dhcpv4-hostname")]
     hostname: HostnameResources,
+    /// RIGROLL: where smoltcp copies each DHCP packet, to read option 42 from.
+    #[cfg(feature = "dhcpv4-ntp")]
+    dhcp_packet: MaybeUninit<[u8; DHCP_PACKET_LEN]>,
 }
 
 #[cfg(feature = "dhcpv4-hostname")]
@@ -100,6 +114,8 @@ impl<const SOCK: usize> StackResources<SOCK> {
                 option: MaybeUninit::uninit(),
                 data: MaybeUninit::uninit(),
             },
+            #[cfg(feature = "dhcpv4-ntp")]
+            dhcp_packet: MaybeUninit::uninit(),
         }
     }
 }
@@ -307,6 +323,11 @@ pub(crate) struct Inner {
     dns_waker: WakerRegistration,
     #[cfg(feature = "dhcpv4-hostname")]
     hostname: *mut HostnameResources,
+    #[cfg(feature = "dhcpv4-ntp")]
+    dhcp_packet: *mut MaybeUninit<[u8; DHCP_PACKET_LEN]>,
+    /// RIGROLL: the NTP servers of the current lease (option 42), empty without one.
+    #[cfg(feature = "dhcpv4-ntp")]
+    ntp_servers: Vec<Ipv4Address, MAX_NTP_SERVERS>,
 }
 
 fn _assert_covariant<'a, 'b: 'a>(x: Stack<'b>) -> Stack<'a> {
@@ -382,6 +403,10 @@ pub fn new<'d, D: Driver, const SOCK: usize>(
         dns_waker: WakerRegistration::new(),
         #[cfg(feature = "dhcpv4-hostname")]
         hostname: &mut resources.hostname,
+        #[cfg(feature = "dhcpv4-ntp")]
+        dhcp_packet: &mut resources.dhcp_packet,
+        #[cfg(feature = "dhcpv4-ntp")]
+        ntp_servers: Vec::new(),
     };
 
     #[cfg(feature = "proto-ipv4")]
@@ -540,6 +565,14 @@ impl<'d> Stack<'d> {
     /// (link-local and every SLAAC address included), as it has them now.
     pub fn for_each_address(&self, mut f: impl FnMut(IpCidr)) {
         self.with(|i| i.iface.ip_addrs().iter().for_each(|a| f(*a)))
+    }
+
+    /// RIGROLL (PATCHES.md): the NTP servers the DHCP server gave with the current lease
+    /// (option 42), at most `MAX_NTP_SERVERS`, in its order; empty without a lease, or
+    /// when it gave none.
+    #[cfg(feature = "dhcpv4-ntp")]
+    pub fn dhcp_ntp_servers(&self) -> Vec<Ipv4Address, MAX_NTP_SERVERS> {
+        self.with(|i| i.ntp_servers.clone())
     }
 
     /// Get the current IPv6 configuration.
@@ -717,7 +750,18 @@ impl Inner {
             ConfigV4::Dhcp(c) => {
                 // Create the socket if it doesn't exist.
                 if self.dhcp_socket.is_none() {
-                    let socket = smoltcp::socket::dhcpv4::Socket::new();
+                    #[allow(unused_mut)]
+                    let mut socket = smoltcp::socket::dhcpv4::Socket::new();
+                    // RIGROLL (PATCHES.md): ask for option 42 too, and keep each packet to read
+                    // it from. Set once, as the socket is made, so it is never lent twice.
+                    #[cfg(feature = "dhcpv4-ntp")]
+                    {
+                        socket.set_parameter_request_list(&DHCP_PARAMETER_REQUEST_LIST);
+                        // safety: the resources outlive the stack (`new()` borrows them for
+                        // `'d`), and nothing else uses this buffer.
+                        let packet = unsafe { &mut *self.dhcp_packet };
+                        socket.set_receive_packet_buffer(packet.write([0; DHCP_PACKET_LEN]));
+                    }
                     let handle = self.sockets.add(socket);
                     self.dhcp_socket = Some(handle);
                 }
@@ -932,9 +976,15 @@ impl Inner {
                         None => false,
                         Some(dhcpv4::Event::Deconfigured) => {
                             self.static_v4 = None;
+                            #[cfg(feature = "dhcpv4-ntp")]
+                            self.ntp_servers.clear();
                             true
                         }
                         Some(dhcpv4::Event::Configured(config)) => {
+                            #[cfg(feature = "dhcpv4-ntp")]
+                            {
+                                self.ntp_servers = ntp_servers(config.packet.as_ref(), config.address.address());
+                            }
                             self.static_v4 = Some(StaticConfigV4 {
                                 address: config.address,
                                 gateway: config.router,
@@ -946,6 +996,8 @@ impl Inner {
                 } else if old_link_up {
                     socket.reset();
                     self.static_v4 = None;
+                    #[cfg(feature = "dhcpv4-ntp")]
+                    self.ntp_servers.clear();
                     true
                 } else {
                     false
@@ -1028,5 +1080,92 @@ impl<'d, D: Driver> Runner<'d, D> {
         })
         .await;
         unreachable!()
+    }
+}
+
+/// RIGROLL (PATCHES.md): the NTP servers in DHCP option 42 of `packet`, if it is the DHCPACK
+/// that gave `address` (smoltcp copies every DHCP packet into the buffer, and leaves an older
+/// one there if a packet is too long); none otherwise. Option 42 holds addresses of 4 bytes
+/// each, in the server's order of preference (RFC 2132 section 8.3).
+#[cfg(feature = "dhcpv4-ntp")]
+fn ntp_servers(
+    packet: Option<&smoltcp::wire::DhcpPacket<&[u8]>>,
+    address: Ipv4Address,
+) -> Vec<Ipv4Address, MAX_NTP_SERVERS> {
+    let mut servers = Vec::new();
+    let Some(packet) = packet else {
+        return servers;
+    };
+    let ack = packet.options().any(|o| o.kind == 53 && o.data == [5]);
+    if !ack || packet.your_ip() != address {
+        return servers;
+    }
+    for option in packet.options().filter(|o| o.kind == 42) {
+        for quad in option.data.chunks_exact(4) {
+            let server = Ipv4Address::new(quad[0], quad[1], quad[2], quad[3]);
+            if !server.is_unspecified() && servers.push(server).is_err() {
+                return servers;
+            }
+        }
+    }
+    servers
+}
+
+#[cfg(all(test, feature = "dhcpv4-ntp"))]
+mod ntp_tests {
+    extern crate std;
+
+    use smoltcp::wire::DhcpPacket;
+
+    use super::{Ipv4Address, ntp_servers};
+
+    /// A DHCP packet giving `yiaddr`, with `options` (kind, data) after the magic cookie.
+    fn packet(yiaddr: [u8; 4], options: &[(u8, &[u8])]) -> std::vec::Vec<u8> {
+        let mut p = std::vec![0u8; 240];
+        p[0] = 2; // BOOTREPLY
+        p[16..20].copy_from_slice(&yiaddr);
+        p[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        for (kind, data) in options {
+            p.push(*kind);
+            p.push(data.len() as u8);
+            p.extend_from_slice(data);
+        }
+        p.push(255);
+        p
+    }
+
+    const ME: [u8; 4] = [192, 168, 178, 90];
+
+    fn servers(p: &[u8]) -> std::vec::Vec<Ipv4Address> {
+        ntp_servers(Some(&DhcpPacket::new_unchecked(p)), Ipv4Address::from(ME))
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn from_the_ack() {
+        let p = packet(ME, &[(53, &[5]), (42, &[192, 168, 178, 1, 10, 0, 0, 2])]);
+        assert_eq!(
+            servers(&p),
+            [Ipv4Address::new(192, 168, 178, 1), Ipv4Address::new(10, 0, 0, 2)]
+        );
+    }
+
+    #[test]
+    fn none_without_option_42_or_from_another_packet() {
+        assert!(servers(&packet(ME, &[(53, &[5])])).is_empty());
+        // An OFFER, an ACK for another address, a stale buffer of zeros.
+        assert!(servers(&packet(ME, &[(53, &[2]), (42, &[1, 2, 3, 4])])).is_empty());
+        assert!(servers(&packet([10, 0, 0, 9], &[(53, &[5]), (42, &[1, 2, 3, 4])])).is_empty());
+        assert!(servers(&[0u8; 300]).is_empty());
+        assert!(ntp_servers(None, Ipv4Address::from(ME)).is_empty());
+    }
+
+    #[test]
+    fn at_most_three_and_no_partial_or_zero_address() {
+        let many: std::vec::Vec<u8> = (1..=5).flat_map(|i| [10, 0, 0, i]).chain([0, 0, 0]).collect();
+        assert_eq!(servers(&packet(ME, &[(53, &[5]), (42, &many)])).len(), 3);
+        let p = packet(ME, &[(53, &[5]), (42, &[0, 0, 0, 0, 10, 0, 0, 1, 10, 0])]);
+        assert_eq!(servers(&p), [Ipv4Address::new(10, 0, 0, 1)]);
     }
 }
